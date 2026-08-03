@@ -15,9 +15,15 @@ Sources:
     for its video recorder — chromium's compositor. No OS
     screen-recording / accessibility permissions required (frames come from
     the app itself, not the OS display server).
-  - Logs: auto-discovers the newest ~/logs/CADabra-*/dev/{macos-desktop-dev
-    or windows-desktop-dev} dir on each request, so start the viewer once
-    and it re-targets across successive test runs.
+  - Logs:
+    - "comfyui" panel — reads ComfyUI's live stdout at
+      `<installPath>/logs/comfyui.log` (installPath resolved from
+      Comfy Desktop's installations.json). Live during the run;
+      falls back to the merged system.log if not available.
+    - "driver" panel — reads the newest test-run's session.log at
+      ~/logs/CADabra-*/dev/{macos,windows}-desktop-dev/session.log.
+    Both re-evaluated per request so a fresh run gets picked up
+    without restarting the viewer.
 
 Deps: stdlib + websocket-client (`pip install websocket-client`).
 
@@ -192,10 +198,16 @@ def _screencast_loop():
 # takes effect without restarting the server.
 # ---------------------------------------------------------------------------
 _LOG_DIR_PATTERNS = (
-    "CADabra-*/dev/macos-desktop-dev",
-    "CADabra-*/dev/windows-desktop-dev",
-    "*/dev/macos-desktop-dev",
-    "*/dev/windows-desktop-dev",
+    # New unified layout: <run>/<branch>/<platform>. Branch varies
+    # (main for bare --desktop, dev for --desktop --dev, or whatever
+    # --branch overrides). Platform is the bare name (no -dev suffix).
+    "*/*/macos-desktop",
+    "*/*/windows-desktop",
+    "*/*/windows-desktop-cuda",
+    # Legacy -dev-suffixed dirs from pre-refactor runs — kept so
+    # historic runs still resolve if the live viewer is aimed at one.
+    "*/*/macos-desktop-dev",
+    "*/*/windows-desktop-dev",
 )
 
 
@@ -212,8 +224,50 @@ def _latest_run_dir():
     return Path(hits[-1])
 
 
+def _comfy_desktop_installations_json() -> Path:
+    """Path to Comfy Desktop's installations.json, per-OS."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / APP_NAME / "installations.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME / "installations.json"
+    return Path.home() / ".config" / APP_NAME / "installations.json"
+
+
+def _comfyui_stdout_log() -> "Path|None":
+    """Live path to ComfyUI's server stdout log. Comfy Desktop redirects
+    its Python child's stdout to `<installPath>/logs/comfyui.log`. Read
+    installations.json to find the active install.
+    Returns None if not resolvable yet (first-run before wizard writes
+    installations.json)."""
+    p = _comfy_desktop_installations_json()
+    if not p.is_file():
+        return None
+    try:
+        data = json.load(open(p))
+    except Exception:
+        return None
+    for inst in (data if isinstance(data, list) else []):
+        if inst.get("sourceId") == "standalone" and inst.get("installPath"):
+            candidate = Path(inst["installPath"]) / "logs" / "comfyui.log"
+            if candidate.exists():
+                return candidate
+    return None
+
+
 def _log_path(which):
-    """which: 'comfyui' | 'driver'"""
+    """which: 'comfyui' | 'driver'
+    - comfyui: prefers ComfyUI's live stdout at
+      <installPath>/logs/comfyui.log (never rotated during a run).
+      Falls back to the merged system.log inside the test-run dir
+      (only present post-run, written by comfy-test's merge_logs.py).
+    - driver: the driver's own session.log inside the test-run dir
+      (populated live via the driver's log() function).
+    """
+    if which == "comfyui":
+        live = _comfyui_stdout_log()
+        if live is not None:
+            return live
     d = _latest_run_dir()
     if not d:
         return None
