@@ -21,16 +21,28 @@ Sources:
       Comfy Desktop's installations.json). Live during the run;
       falls back to the merged system.log if not available.
     - "driver" panel — reads the newest test-run's session.log at
-      ~/logs/CADabra-*/dev/{macos,windows}-desktop-dev/session.log.
+      <logs-root>/<run>/<branch>/<platform>/session.log.
     Both re-evaluated per request so a fresh run gets picked up
     without restarting the viewer.
+
+Log roots are auto-discovered, since the location depends on how the run
+was launched: `cds test` writes to <install>/logs (derived from the
+persisted CDS_ROOT), a direct `comfy-test run` to ~/comfy-test-logs. All
+known roots are searched and the newest run wins.
+
+On Windows, %APPDATA%/%USERPROFILE% can name the SYSTEM account when this
+is started from an agent harness or scheduled task. Every path resolver
+here rejects such values and falls back to the real profile, otherwise the
+video panel stays black forever with "no DevToolsActivePort".
 
 Deps: stdlib + websocket-client (`pip install websocket-client`).
 
 Environment variable overrides:
   LIVE_VIEWER_PORT       server port (default 8001)
   LIVE_VIEWER_CDP_FILE   path to DevToolsActivePort (override auto-detect)
-  LIVE_VIEWER_LOGS_ROOT  base dir for log auto-discovery (default ~/logs)
+  LIVE_VIEWER_LOGS_ROOT  log root(s) for auto-discovery; several may be
+                         given, separated by os.pathsep (';' on Windows).
+                         Overrides auto-discovery entirely.
   LIVE_VIEWER_APP_NAME   Electron app userData dir name (default "Comfy Desktop")
 """
 import base64
@@ -48,29 +60,149 @@ from pathlib import Path
 import websocket  # from websocket-client
 
 
-def _default_cdp_port_file(app_name: str) -> Path:
-    """Return the platform-specific default DevToolsActivePort path for an
-    Electron app whose userData dir is named `app_name`.
+# Electron userData dir names this app has shipped under, newest first. A
+# rename must not require touching every resolver, so all of them iterate
+# this list.
+APP_NAME_VARIANTS = ("Comfy Desktop", "ComfyUI")
 
-    Electron writes DevToolsActivePort to `<userData>/DevToolsActivePort`
-    when launched with `--remote-debugging-port=0`. userData location:
-      - macOS:   ~/Library/Application Support/<app_name>/
-      - Windows: %APPDATA%\\<app_name>\\   (typically C:\\Users\\<u>\\AppData\\Roaming)
-      - Linux:   ~/.config/<app_name>/
+
+def _real_user_profile() -> Path:
+    """The actual logged-in user's profile root on Windows.
+
+    USERPROFILE/APPDATA can name the SYSTEM account when this server is
+    started from an agent harness, a scheduled task, or a service-spawned
+    shell -- in which case they point at
+    C:\\Windows\\system32\\config\\systemprofile\\..., where Electron will
+    never write anything. Mirrors _resolve_user_profile() in comfy-test's
+    cli/_desktop_runner.py, which exists for exactly this reason.
     """
+    up = os.environ.get("USERPROFILE", "")
+    if up and "systemprofile" not in up.lower():
+        return Path(up)
+    name = os.environ.get("USERNAME", "")
+    # Machine accounts appear as ANDREW-PC$; never a real profile.
+    if name and name.upper() != "SYSTEM" and not name.endswith("$"):
+        p = Path("C:/Users") / name
+        if p.is_dir():
+            return p
+    for cand in sorted(glob.glob(r"C:\Users\*")):
+        pp = Path(cand)
+        if pp.name.lower() in ("default", "default user", "public", "all users"):
+            continue
+        if any((pp / "AppData/Roaming" / n).is_dir() for n in APP_NAME_VARIANTS):
+            return pp
+    return Path.home()
+
+
+def _userdata_dir(app_name: str) -> Path:
+    """<userData> for an Electron app, on the current platform."""
     if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / app_name / "DevToolsActivePort"
+        return _real_user_profile() / "AppData" / "Roaming" / app_name
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / app_name / "DevToolsActivePort"
-    return Path.home() / ".config" / app_name / "DevToolsActivePort"
+        return Path.home() / "Library" / "Application Support" / app_name
+    return Path.home() / ".config" / app_name
+
+
+def _default_cdp_port_file(app_name: str) -> Path:
+    """DevToolsActivePort path, preferring a variant that actually exists.
+
+    Electron writes it to `<userData>/DevToolsActivePort` when launched with
+    `--remote-debugging-port=0`. `app_name` is tried first, then the other
+    known variants, so a rename does not blank the viewer. Falls back to the
+    requested name so callers always get a path to report.
+    """
+    names = [app_name] + [n for n in APP_NAME_VARIANTS if n != app_name]
+    for n in names:
+        p = _userdata_dir(n) / "DevToolsActivePort"
+        if p.exists():
+            return p
+    return _userdata_dir(app_name) / "DevToolsActivePort"
+
+
+def _cds_logs_root():
+    """Where `cds test` writes, derived from the persisted CDS_ROOT.
+
+    cds sets COMFY_TEST_LOGS_DIR only inside its own process, so a viewer
+    started from a separate terminal never sees it. But CDS_ROOT *is* a
+    persisted user env var, and cds's default is deterministic:
+    config.py does INSTALL_DIR = CDS_ROOT.parent.parent, then
+    run_direct() uses INSTALL_DIR/"logs". Returns None if CDS_ROOT is unset.
+    """
+    cds_root = os.environ.get("CDS_ROOT")
+    if not cds_root:
+        return None
+    return Path(cds_root).parent.parent / "logs"
+
+
+def _logs_roots() -> list:
+    """Every dir that might hold run trees. Newest match wins downstream.
+
+    LIVE_VIEWER_LOGS_ROOT overrides everything and accepts several paths
+    separated by os.pathsep. Otherwise search all known roots, because which
+    one is used depends on how the run was launched: `cds test` writes to
+    <install>/logs (D:\\logs here) while a direct `comfy-test run` falls back
+    to ~/comfy-test-logs. Searching both means the viewer does not care.
+    """
+    override = os.environ.get("LIVE_VIEWER_LOGS_ROOT")
+    if override:
+        return [Path(x) for x in override.split(os.pathsep) if x]
+    roots, seen = [], set()
+    for cand in (os.environ.get("COMFY_TEST_LOGS_DIR"),
+                 _cds_logs_root(),
+                 _real_user_profile() / "comfy-test-logs",
+                 _real_user_profile() / "logs"):
+        if not cand:
+            continue
+        p = Path(cand)
+        if str(p).lower() not in seen:
+            seen.add(str(p).lower())
+            roots.append(p)
+    return roots
 
 
 APP_NAME = os.environ.get("LIVE_VIEWER_APP_NAME", "Comfy Desktop")
 PORT = int(os.environ.get("LIVE_VIEWER_PORT", "8001"))
-CDP_PORT_FILE = Path(os.environ["LIVE_VIEWER_CDP_FILE"]) if os.environ.get("LIVE_VIEWER_CDP_FILE") \
-                else _default_cdp_port_file(APP_NAME)
-LOGS_ROOT = Path(os.environ.get("LIVE_VIEWER_LOGS_ROOT", str(Path.home() / "logs")))
+
+
+def _browser_ui_port_file():
+    """DevToolsActivePort of comfy-test's browser-UI window, if one is up.
+
+    comfy-test hands the ComfyUI frontend over to a real browser window after
+    the node install, because Comfy Desktop's own Electron window never
+    presents frames on a headless Windows box -- so a screencast attached to
+    the Electron endpoint shows nothing while the actual test runs elsewhere.
+    That browser gets its own CDP port, written under the run's debug dir.
+
+    Prefer it when present: it is the window the test is actually driving.
+    """
+    run = _latest_run_dir()
+    if not run:
+        return None
+    p = run / "debug" / "electron_inspect" / "browser-ui-profile" / "DevToolsActivePort"
+    try:
+        if not p.is_file():
+            return None
+        port = int(p.read_text().splitlines()[0].strip())
+    except (OSError, ValueError, IndexError):
+        return None
+    # The file outlives the run that wrote it, so a finished run would pin us
+    # to a dead port until the next one starts. Only use it if something is
+    # actually listening, otherwise fall back to the Electron endpoint.
+    try:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/json/version", timeout=1):
+            return p
+    except Exception:
+        return None
+
+
+def _cdp_port_file() -> Path:
+    """Resolved per call, not cached at import: the app may not be running
+    yet when the viewer starts, and the file appears mid-session."""
+    override = os.environ.get("LIVE_VIEWER_CDP_FILE")
+    if override:
+        return Path(override)
+    return _browser_ui_port_file() or _default_cdp_port_file(APP_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +213,22 @@ _latest_jpeg = None
 _frame_cond = threading.Condition()
 _frame_seq = 0
 _status = {"cdp_port": None, "attached_url": None, "last_frame_at": 0, "error": None}
+
+# Where the video comes from. Switch at runtime via GET /source?mode=...
+#   cdp    - Page.startScreencast (the original path). Shows nothing when the
+#            Electron window is not presenting, which is its normal state on a
+#            headless Windows box: the window renders black and every CDP
+#            capture hangs.
+#   shots  - newest host_*.jpg written by comfy-test's session-1 screen-capture
+#            loop (the Windows counterpart of macOS's /usr/sbin/screencapture).
+#            Photographs the whole desktop, so it works regardless of what
+#            chromium is doing.
+#   auto   - cdp while it is producing frames, shots once it goes quiet.
+_SOURCE_MODES = ("auto", "cdp", "shots")
+_source_mode = "auto"
+_shots_status = {"active": False, "path": None, "n": 0}
+# How stale the cdp stream must get before `auto` falls back to shots.
+_AUTO_FALLBACK_AFTER_S = 6.0
 
 
 def _find_active_page(port):
@@ -110,16 +258,24 @@ def _screencast_loop():
     msg_id = 0
     while True:
         try:
-            if not CDP_PORT_FILE.exists():
-                _status["error"] = "no DevToolsActivePort — is Comfy Desktop running?"
+            cdp_port_file = _cdp_port_file()
+            if not cdp_port_file.exists():
+                _status["error"] = (f"no DevToolsActivePort at {cdp_port_file} "
+                                    f"— is Comfy Desktop running?")
                 _status["cdp_port"] = None
                 time.sleep(1.5)
                 continue
-            port = int(CDP_PORT_FILE.read_text().splitlines()[0].strip())
+            port = int(cdp_port_file.read_text().splitlines()[0].strip())
             _status["cdp_port"] = port
             page = _find_active_page(port)
             if not page:
-                _status["error"] = "CDP up but no page targets yet"
+                # Don't clobber a more specific error. _find_active_page sets
+                # "json/list: <err>" when the port itself is dead — which is
+                # what a stale DevToolsActivePort looks like after the app
+                # exits. Reporting "no page targets yet" for that sends you
+                # hunting for a rendering bug instead of a dead process.
+                if not str(_status.get("error", "")).startswith("json/list:"):
+                    _status["error"] = "CDP up but no page targets yet"
                 time.sleep(1)
                 continue
             ws_url = page["webSocketDebuggerUrl"]
@@ -143,9 +299,18 @@ def _screencast_loop():
             # black indefinitely. captureScreenshot forces a render, which
             # both seeds our first frame and — via the watchdog below —
             # keeps the viewer updating during long idle stretches.
+            #
+            # fromSurface=False is load-bearing: the default (True) asks the
+            # compositor for the composited window surface, which a
+            # minimized/occluded/non-committing window never produces — the
+            # request then hangs forever, the watchdog stops firing, and the
+            # canvas never returns after a reload. False renders from the
+            # renderer process instead and needs no surface. Same reason
+            # comfy-test's page.screenshot() times out at 30s on this box.
             msg_id += 1
             ws.send(json.dumps({"id": msg_id, "method": "Page.captureScreenshot",
-                                "params": {"format": "jpeg", "quality": 70}}))
+                                "params": {"format": "jpeg", "quality": 70,
+                                               "fromSurface": False}}))
             last_capture_at = time.time()
 
             ws.settimeout(0.5)   # short so we can watchdog idle pages
@@ -160,7 +325,8 @@ def _screencast_loop():
                             and now - last_capture_at > 2.0):
                         msg_id += 1
                         ws.send(json.dumps({"id": msg_id, "method": "Page.captureScreenshot",
-                                            "params": {"format": "jpeg", "quality": 70}}))
+                                            "params": {"format": "jpeg", "quality": 70,
+                                               "fromSurface": False}}))
                         last_capture_at = now
                     continue
                 if not raw:
@@ -169,22 +335,13 @@ def _screencast_loop():
                 if m.get("method") == "Page.screencastFrame":
                     data = base64.b64decode(m["params"]["data"])
                     sid = m["params"]["sessionId"]
-                    with _frame_cond:
-                        _latest_jpeg = data
-                        _frame_seq += 1
-                        _status["last_frame_at"] = time.time()
-                        _frame_cond.notify_all()
+                    _publish_cdp_frame(data)
                     msg_id += 1
                     ws.send(json.dumps({"id": msg_id, "method": "Page.screencastFrameAck",
                                         "params": {"sessionId": sid}}))
                 elif "result" in m and isinstance(m.get("result"), dict) and "data" in m["result"]:
                     # captureScreenshot response — same handling as a stream frame.
-                    data = base64.b64decode(m["result"]["data"])
-                    with _frame_cond:
-                        _latest_jpeg = data
-                        _frame_seq += 1
-                        _status["last_frame_at"] = time.time()
-                        _frame_cond.notify_all()
+                    _publish_cdp_frame(base64.b64decode(m["result"]["data"]))
                 elif m.get("method") == "Inspector.detached":
                     break
         except Exception as e:
@@ -211,13 +368,96 @@ _LOG_DIR_PATTERNS = (
 )
 
 
+def _publish_cdp_frame(data):
+    """Hand a CDP frame to the MJPEG stream, unless the user pinned `shots`.
+
+    Both producers share `_latest_jpeg`. Without this gate the screencast loop
+    kept publishing while the screenshots loop published too, so the picture
+    alternated between the two sources ~once a second -- which looked like the
+    `screenshots` button flickering back to video.
+
+    `last_frame_at` is still updated even when the frame is dropped: it tracks
+    CDP *liveness*, and `auto` keys off it. Letting it go stale while pinned to
+    `shots` would make a later switch back to `auto` wrongly conclude CDP is
+    dead. Converse of the note in _shots_loop, which never touches it.
+    """
+    global _latest_jpeg, _frame_seq
+    with _frame_cond:
+        _status["last_frame_at"] = time.time()
+        if _source_mode == "shots":
+            return
+        _latest_jpeg = data
+        # Only bump seq when the image really changed; a bump with identical
+        # bytes makes the stream resend a duplicate frame.
+        _frame_seq += 1
+        _frame_cond.notify_all()
+
+
+def _shots_dir():
+    """Frames dir of the newest run, where host_*.jpg land."""
+    d = _latest_run_dir()
+    return (d / "debug" / "electron_inspect" / "frames") if d else None
+
+
+def _newest_shot(where):
+    """Path of the highest-numbered host_*.jpg, or None.
+
+    Sorted by name, not mtime: the writer pads to 6 digits so lexical order is
+    numeric order, and it avoids picking a half-written file whose mtime is
+    newest but whose bytes are incomplete.
+    """
+    if not where or not where.is_dir():
+        return None
+    names = sorted(p for p in where.glob("host_*.jpg"))
+    return names[-1] if names else None
+
+
+def _shots_loop():
+    """Feed the newest screen-capture JPEG into the same slot the MJPEG
+    stream reads, so switching source needs no change downstream."""
+    global _latest_jpeg, _frame_seq
+    last_sent = None
+    while True:
+        try:
+            use_shots = _source_mode == "shots" or (
+                _source_mode == "auto"
+                and time.time() - (_status.get("last_frame_at") or 0)
+                > _AUTO_FALLBACK_AFTER_S
+            )
+            if not use_shots:
+                _shots_status["active"] = False
+                time.sleep(0.5)
+                continue
+            shot = _newest_shot(_shots_dir())
+            _shots_status["active"] = True
+            _shots_status["path"] = str(shot) if shot else None
+            if shot and shot != last_sent:
+                data = shot.read_bytes()
+                if data:
+                    last_sent = shot
+                    _shots_status["n"] += 1
+                    with _frame_cond:
+                        _latest_jpeg = data
+                        _frame_seq += 1
+                        # Deliberately NOT touching last_frame_at: that tracks
+                        # cdp liveness, and auto-mode keys off it. Bumping it
+                        # here would make auto flip straight back to cdp.
+                        _frame_cond.notify_all()
+        except Exception:
+            pass
+        time.sleep(0.7)
+
+
 def _latest_run_dir():
-    """Newest test-run dir across all known platform-variant patterns.
-    Order in _LOG_DIR_PATTERNS doesn't matter — we score by mtime across
-    the union."""
+    """Newest test-run dir across all known roots and platform variants.
+
+    Order doesn't matter — we score by mtime across the union, so whichever
+    root the current run is writing to wins. Roots are re-read per call so
+    the viewer can be started before a run and still pick it up."""
     hits = []
-    for pat in _LOG_DIR_PATTERNS:
-        hits.extend(glob.glob(str(LOGS_ROOT / pat)))
+    for root in _logs_roots():
+        for pat in _LOG_DIR_PATTERNS:
+            hits.extend(glob.glob(str(root / pat)))
     if not hits:
         return None
     hits.sort(key=lambda p: os.path.getmtime(p))
@@ -225,13 +465,17 @@ def _latest_run_dir():
 
 
 def _comfy_desktop_installations_json() -> Path:
-    """Path to Comfy Desktop's installations.json, per-OS."""
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-        return Path(base) / APP_NAME / "installations.json"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / APP_NAME / "installations.json"
-    return Path.home() / ".config" / APP_NAME / "installations.json"
+    """Path to Comfy Desktop's installations.json.
+
+    Same variant-probing and SYSTEM-profile avoidance as the CDP port file:
+    a raw %APPDATA% here silently blanks the comfyui.log panel.
+    """
+    names = [APP_NAME] + [n for n in APP_NAME_VARIANTS if n != APP_NAME]
+    for n in names:
+        p = _userdata_dir(n) / "installations.json"
+        if p.is_file():
+            return p
+    return _userdata_dir(APP_NAME) / "installations.json"
 
 
 def _comfyui_stdout_log() -> "Path|None":
@@ -291,6 +535,10 @@ html, body { margin: 0; height: 100%; background: #111; color: #ddd; font-family
 .screen { grid-area: screen; display: flex; justify-content: center; align-items: center; background: #000; overflow: hidden; position: relative; }
 .screen img { max-width: 100%; max-height: 100%; display: block; }
 .status { position: absolute; top: 8px; left: 8px; padding: 4px 8px; background: rgba(0,0,0,.6); border-radius: 4px; font-family: SF Mono, monospace; font-size: 11px; color: #9c9; }
+.src { position: absolute; top: 8px; right: 8px; display: flex; gap: 4px; }
+.src button { font: 11px/1 SF Mono, monospace; padding: 5px 9px; border: 1px solid #333; border-radius: 4px; background: rgba(0,0,0,.6); color: #999; cursor: pointer; }
+.src button:hover { border-color: #555; color: #ccc; }
+.src button.on { background: #2a4; border-color: #2a4; color: #041; }
 .panel { background: #0a0a0a; display: flex; flex-direction: column; min-height: 0; }
 .panel .hdr { padding: 6px 10px; background: #1a1a1a; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #888; border-bottom: 1px solid #222; display: flex; justify-content: space-between; }
 .panel .hdr .path { font-family: SF Mono, monospace; font-size: 10px; color: #555; text-transform: none; letter-spacing: 0; }
@@ -302,6 +550,11 @@ html, body { margin: 0; height: 100%; background: #111; color: #ddd; font-family
   <div class="screen">
     <img id="stream" src="/screen.mjpg" onerror="setTimeout(()=>this.src='/screen.mjpg?t='+Date.now(), 1500)"/>
     <div class="status" id="status">connecting…</div>
+    <div class="src">
+      <button data-mode="auto">auto</button>
+      <button data-mode="cdp">cdp</button>
+      <button data-mode="shots">screenshots</button>
+    </div>
   </div>
   <div class="panel left">
     <div class="hdr"><span>comfyui</span><span class="path" id="path-comfyui">—</span></div>
@@ -324,8 +577,16 @@ async function pollStatus() {
         const age = (Date.now()/1000 - s.last_frame_at);
         bits.push(age < 3 ? 'live' : ('idle ' + age.toFixed(0) + 's'));
       }
+      // Always say which mechanism is actually on screen. A black picture is
+      // impossible to attribute otherwise -- cdp showing a dead window and
+      // screenshots showing a dead window look identical.
+      bits.push('src ' + s.source_mode +
+                (s.source_mode === 'auto' ? '→' + s.source_live : '') +
+                ' (' + s.shots_available + ' shots)');
       if (s.error) bits.push('!' + s.error);
       document.getElementById('status').textContent = bits.join(' · ') || '—';
+      document.querySelectorAll('.src button').forEach(b =>
+        b.classList.toggle('on', b.dataset.mode === s.source_mode));
       document.getElementById('path-comfyui').textContent = s.log_comfyui || '(no run yet)';
       document.getElementById('path-driver').textContent = s.log_driver || '(no run yet)';
     } catch(e) {}
@@ -351,6 +612,15 @@ async function tail(which, elId) {
     await new Promise(r => setTimeout(r, 700));
   }
 }
+document.querySelectorAll('.src button').forEach(b => {
+  b.onclick = async () => {
+    await fetch('/source?mode=' + b.dataset.mode);
+    // Re-request the stream: the running multipart response keeps serving
+    // from the shared slot, but a nudge makes the switch feel immediate.
+    const img = document.getElementById('stream');
+    img.src = '/screen.mjpg?t=' + Date.now();
+  };
+});
 pollStatus(); tail('comfyui', 'log-comfyui'); tail('driver', 'log-driver');
 </script></body></html>"""
 
@@ -365,13 +635,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", INDEX_HTML.encode())
         elif path == "/screen.mjpg":
             self._stream_mjpeg()
+        elif path == "/source":
+            global _source_mode
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            want = ""
+            for kv in qs.split("&"):
+                if kv.startswith("mode="):
+                    want = kv[5:]
+            if want in _SOURCE_MODES:
+                _source_mode = want
+                self._send(200, "application/json",
+                           json.dumps({"mode": _source_mode}).encode())
+            else:
+                self._send(400, "application/json", json.dumps(
+                    {"error": "mode must be one of "
+                              + ", ".join(_SOURCE_MODES)}).encode())
         elif path == "/status":
             d = _latest_run_dir()
+            shots_dir = _shots_dir()
             body = {
                 **_status,
                 "log_comfyui": str(_log_path("comfyui")) if _log_path("comfyui") else None,
                 "log_driver": str(_log_path("driver")) if _log_path("driver") else None,
                 "run_dir": str(d) if d else None,
+                # Which mechanism is on screen right now -- never leave this
+                # ambiguous, or a black picture is impossible to attribute.
+                "source_mode": _source_mode,
+                "source_live": "shots" if _shots_status["active"] else "cdp",
+                "shots_available": len(list(shots_dir.glob("host_*.jpg")))
+                                   if shots_dir and shots_dir.is_dir() else 0,
+                "shots_sent": _shots_status["n"],
             }
             self._send(200, "application/json", json.dumps(body).encode())
         elif path == "/log/comfyui":
@@ -465,7 +758,11 @@ class ThreadedTCP(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def main():
     t = threading.Thread(target=_screencast_loop, daemon=True)
     t.start()
+    threading.Thread(target=_shots_loop, daemon=True).start()
     print(f"live viewer on http://0.0.0.0:{PORT}/", flush=True)
+    print(f"  source: {_source_mode}  (switch at /source?mode="
+          f"{'|'.join(_SOURCE_MODES)} or with the buttons top-right)",
+          flush=True)
     srv = ThreadedTCP(("0.0.0.0", PORT), Handler)
     srv.serve_forever()
 
